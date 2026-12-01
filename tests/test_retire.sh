@@ -358,6 +358,42 @@ else
   printf '  skip  running as root: directory permissions are not enforced\n'
 fi
 
+# --- put, restore and purge keep the parent directory's mtime ----------------
+# Renaming or deleting a name updates the mtime of the directory holding it, which made
+# old project directories sort as recently worked on. ctime still records the change.
+mtime_ns(){ python3 -c 'import os, sys; print(os.stat(sys.argv[1]).st_mtime_ns)' "$1"; }
+ctime_ns(){ python3 -c 'import os, sys; print(os.stat(sys.argv[1]).st_ctime_ns)' "$1"; }
+age_dir(){ python3 -c 'import os, sys; t = 1767323045123456789; os.utime(sys.argv[1], ns=(t, t))' "$1"; }
+mkdir -p "$TMP/keep/proj/keepdir"
+echo x > "$TMP/keep/proj/keepdir/a.parquet"
+age_dir "$TMP/keep/proj"
+m0=$(mtime_ns "$TMP/keep/proj"); c0=$(ctime_ns "$TMP/keep/proj")
+"$RETIRE" put "$TMP/keep/proj/keepdir" --reason test >/dev/null
+[ "$(mtime_ns "$TMP/keep/proj")" = "$m0" ] && ok "put keeps the parent's mtime" \
+                                           || bad "put changed the parent's mtime"
+[ -n "$(ls "$TMP/keep/proj" | grep '^keepdir\.RETIRED')" ] && ok "  and the rename still happened" \
+                                                             || bad "put did not rename"
+"$RETIRE" restore keepdir >/dev/null
+[ "$(mtime_ns "$TMP/keep/proj")" = "$m0" ] && ok "restore keeps the parent's mtime" \
+                                           || bad "restore changed the parent's mtime"
+"$RETIRE" put "$TMP/keep/proj/keepdir" --reason test >/dev/null
+"$RETIRE" purge keepdir --yes >/dev/null
+[ "$(mtime_ns "$TMP/keep/proj")" = "$m0" ] && ok "purge keeps the parent's mtime" \
+                                           || bad "purge changed the parent's mtime"
+[ -z "$(ls "$TMP/keep/proj")" ] && ok "  and the delete still happened" || bad "purge left the path"
+[ "$(ctime_ns "$TMP/keep/proj")" != "$c0" ] && ok "parent ctime still records the change" \
+                                            || bad "parent ctime did not move"
+if [ "$(id -u)" -ne 0 ]; then
+  mkdir -p "$TMP/keep/proj/rollme2"
+  age_dir "$TMP/keep/proj"; m0=$(mtime_ns "$TMP/keep/proj")
+  chmod 555 "$RETIRE_STATE"
+  "$RETIRE" put "$TMP/keep/proj/rollme2" --reason test >/dev/null 2>&1 || true
+  chmod 755 "$RETIRE_STATE"
+  [ -d "$TMP/keep/proj/rollme2" ] && [ "$(mtime_ns "$TMP/keep/proj")" = "$m0" ] \
+    && ok "a rolled-back put keeps the parent's mtime" || bad "rolled-back put changed the parent's mtime"
+fi
+rm -rf "$TMP/keep"
+
 # --- real file read is caught immediately (no 36h blind spot) ----------------
 mkdir -p "$TMP/readtest"
 echo "important data" > "$TMP/readtest/data.txt"

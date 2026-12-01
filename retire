@@ -28,7 +28,7 @@ for _stream in (sys.stdout, sys.stderr):
         except Exception:
             pass
 
-__version__ = "1.2.0"
+__version__ = "1.2.1"
 
 
 def _fspath(p):
@@ -645,6 +645,41 @@ def notify(title, body, urgency="normal"):
     return ok
 
 
+# ------------------------------------------------------------- directory times
+
+@contextlib.contextmanager
+def _keep_dir_times(*dirs):
+    """Give each directory in `dirs` back the mtime it had before the block.
+
+    Creating, removing or renaming a name updates the mtime of the directory that holds
+    it (POSIX), so put, restore and purge would otherwise make that directory look
+    recently worked on to `ls -t` and file managers. The kernel still updates ctime,
+    which cannot be set, so the change stays on record; atime is left as it is. A
+    directory whose mtime did not change is not touched. Setting an explicit time
+    requires owning the directory: when that fails, the new mtime stays and a warning
+    says so.
+    """
+    saved = []
+    for d in dict.fromkeys(dirs):
+        try:
+            saved.append((d, os.stat(d).st_mtime_ns))
+        except OSError:
+            pass
+    try:
+        yield
+    finally:
+        for d, mtime_ns in saved:
+            try:
+                st = os.stat(d)
+                if st.st_mtime_ns != mtime_ns:
+                    os.utime(d, ns=(st.st_atime_ns, mtime_ns))
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                sys.stderr.write("retire: could not keep the modification time of %s: %s\n"
+                                 % (d, exc.strerror or exc))
+
+
 # ---------------------------------------------------------------- ledger verbs
 
 def _resolve_target(raw, verb):
@@ -723,27 +758,28 @@ def cmd_put(a):
     dst = "%s.RETIRED.%s" % (src, date.today().strftime("%Y%m%d"))
     if os.path.lexists(dst):
         sys.exit("target already exists: %s" % dst)
-    try:
-        os.rename(src, dst)                      # same fs -> atomic, no copy
-    except OSError as exc:
-        sys.exit("could not rename %s: %s" % (src, exc))
-    try:
-        e = _record(src, dst, a.reason, a.review_in)
-    except BaseException as exc:
-        # Any failure to record (ledger unwritable, a racing put, Ctrl-C during the scan)
-        # must not leave a rename the ledger does not know about: move it back first,
-        # without clobbering anything recreated at src in the meantime.
-        if os.path.lexists(src):
-            sys.exit("could not record %s (%s) and %s is now occupied; retired copy is at %s"
-                     % (src, exc, src, dst))
+    with _keep_dir_times(os.path.dirname(src)):
         try:
-            os.rename(dst, src)
-        except OSError as back:
-            sys.exit("could not record %s (%s) and could not move it back (%s); it is at %s"
-                     % (src, exc, back, dst))
-        if isinstance(exc, OSError):
-            sys.exit("could not record %s: %s; moved it back, nothing changed" % (src, exc))
-        raise
+            os.rename(src, dst)                  # same fs -> atomic, no copy
+        except OSError as exc:
+            sys.exit("could not rename %s: %s" % (src, exc))
+        try:
+            e = _record(src, dst, a.reason, a.review_in)
+        except BaseException as exc:
+            # Any failure to record (ledger unwritable, a racing put, Ctrl-C during the
+            # scan) must not leave a rename the ledger does not know about: move it back
+            # first, without clobbering anything recreated at src in the meantime.
+            if os.path.lexists(src):
+                sys.exit("could not record %s (%s) and %s is now occupied; retired copy is at %s"
+                         % (src, exc, src, dst))
+            try:
+                os.rename(dst, src)
+            except OSError as back:
+                sys.exit("could not record %s (%s) and could not move it back (%s); it is at %s"
+                         % (src, exc, back, dst))
+            if isinstance(exc, OSError):
+                sys.exit("could not record %s: %s; moved it back, nothing changed" % (src, exc))
+            raise
     print("retired %s -> %s (%.1f GB, review after %s)"
           % (src, dst, e["bytes"] / 1e9, e["review_after"]))
 
@@ -1137,26 +1173,27 @@ def cmd_restore(a):
                          % (a.name, retired_path))
             if os.path.lexists(original_path):
                 sys.exit("original path is occupied: %s" % original_path)
-            try:
-                os.rename(retired_path, original_path)
-            except OSError as exc:
-                sys.exit("could not restore %s: %s" % (retired_path, exc))
-            try:
-                e["status"] = "restored"
-                e["restored_on"] = date.today().isoformat()
-                _save(entries)
-            except BaseException as exc:
-                if os.path.lexists(retired_path):
-                    sys.exit("could not update ledger (%s) and %s is now occupied; restored copy is at %s"
-                             % (exc, retired_path, original_path))
+            with _keep_dir_times(os.path.dirname(retired_path), os.path.dirname(original_path)):
                 try:
-                    os.rename(original_path, retired_path)
-                except OSError as back:
-                    sys.exit("could not update ledger (%s) and could not move %s back (%s); it is at %s"
-                             % (exc, original_path, back, original_path))
-                if isinstance(exc, OSError):
-                    sys.exit("could not update ledger: %s; moved it back, nothing changed" % exc)
-                raise
+                    os.rename(retired_path, original_path)
+                except OSError as exc:
+                    sys.exit("could not restore %s: %s" % (retired_path, exc))
+                try:
+                    e["status"] = "restored"
+                    e["restored_on"] = date.today().isoformat()
+                    _save(entries)
+                except BaseException as exc:
+                    if os.path.lexists(retired_path):
+                        sys.exit("could not update ledger (%s) and %s is now occupied; restored copy is at %s"
+                                 % (exc, retired_path, original_path))
+                    try:
+                        os.rename(original_path, retired_path)
+                    except OSError as back:
+                        sys.exit("could not update ledger (%s) and could not move %s back (%s); it is at %s"
+                                 % (exc, original_path, back, original_path))
+                    if isinstance(exc, OSError):
+                        sys.exit("could not update ledger: %s; moved it back, nothing changed" % exc)
+                    raise
     except OSError as exc:
         sys.exit("could not lock ledger: %s; nothing changed" % exc)
     print("restored %s -> %s" % (retired_path, original_path))
@@ -1175,13 +1212,14 @@ def cmd_purge(a):
             if not os.path.lexists(retired_path):
                 sys.exit("retired path is missing: %s" % retired_path)
             print("deleting %s (%.1f GB) ..." % (retired_path, e["bytes"] / 1e9))
-            try:
-                if os.path.isdir(retired_path) and not os.path.islink(retired_path):
-                    shutil.rmtree(retired_path)
-                else:
-                    os.remove(retired_path)      # put also accepts single files
-            except OSError as exc:
-                sys.exit("could not delete %s: %s" % (retired_path, exc))
+            with _keep_dir_times(os.path.dirname(retired_path)):
+                try:
+                    if os.path.isdir(retired_path) and not os.path.islink(retired_path):
+                        shutil.rmtree(retired_path)
+                    else:
+                        os.remove(retired_path)  # put also accepts single files
+                except OSError as exc:
+                    sys.exit("could not delete %s: %s" % (retired_path, exc))
             e["status"] = "purged"
             e["purged_on"] = date.today().isoformat()
             try:

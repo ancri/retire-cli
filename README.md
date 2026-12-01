@@ -35,6 +35,15 @@ silently reading stale data. Timestamp checks tell you something *touched* the t
 the move tells you something *broke without it*, which is the question you actually
 care about.
 
+## Directory times
+
+Renaming or deleting a name updates the modification time of the directory that holds
+it, so retiring `proj/cache` would make `proj` sort as recently worked on in `ls -t` and
+file managers. `put`, `restore` and `purge` set that directory's mtime back to what it
+was. Its ctime, which cannot be set, still records the change (`ls -lc`). Setting an
+explicit time requires owning the directory; where that fails, the new mtime stays and
+`retire` prints a warning.
+
 ## Install
 
 No dependencies beyond Python 3.7+ and a POSIX shell.

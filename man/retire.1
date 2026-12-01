@@ -1,4 +1,4 @@
-.TH RETIRE 1 "2026-11-24" "retire 1.2.0" "User Commands"
+.TH RETIRE 1 "2026-11-30" "retire 1.2.1" "User Commands"
 .SH NAME
 retire \- set paths aside for later deletion, with a ledger and a safety review
 .SH SYNOPSIS
@@ -34,6 +34,17 @@ depended on it fails loudly with ENOENT rather than silently reading stale data.
 checks described under
 .B DETECTION
 are a secondary signal.
+.PP
+.BR put ,
+.B restore
+and
+.B purge
+leave the modification time of the directory holding the path as it was. Renaming or
+deleting a name would otherwise update it, making an old directory sort as recently
+worked on. Its
+.IR ctime ,
+which cannot be set, still records the change. Setting an explicit time requires owning
+the directory; where that fails, the new time stays and a warning is printed.
 .SH COMMANDS
 .TP
 .BI "put " path " " [ \-\-reason " R" "] [" \-\-review\-in " 90d" ]
