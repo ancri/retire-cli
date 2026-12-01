@@ -47,9 +47,11 @@ out=$("$RETIRE" bogus 2>&1) && bad "unknown command should exit non-zero" \
 check "doctor reports platform"       "platform" "$("$RETIRE" doctor 2>&1)"
 
 # --- put and baseline -------------------------------------------------------
-check "put reports the rename" "RETIRED" "$("$RETIRE" put "$TMP/tree" --reason test --review-in 30d 2>&1)"
-R=$(ls -d "$TMP"/tree.RETIRED.* 2>/dev/null || true)
-[ -d "$R" ] && ok "retired directory exists" || bad "retired directory missing"
+today=$(date +%Y%m%d)
+check "put reports the move" "\.tree\.RETIRED\.$today/tree" \
+  "$("$RETIRE" put "$TMP/tree" --reason test --review-in 30d 2>&1)"
+R="$TMP/.tree.RETIRED.$today/tree"
+[ -d "$R" ] && ok "path moved into a hidden folder in its own directory" || bad "retired directory missing"
 [ ! -e "$TMP/tree" ] && ok "original path is gone" || bad "original path still present"
 check "list shows the entry" "tree" "$("$RETIRE" list 2>&1)"
 check "clean review holds"   "holding" "$("$RETIRE" review 2>&1)"
@@ -61,14 +63,14 @@ mkdir -p "$TMP/other/tree"
 out=$("$RETIRE" put "$TMP/other/tree" --reason dup 2>&1) && bad "duplicate name should exit non-zero" \
                                                           || check "duplicate name is refused" "already an active ledger entry" "$out"
 [ -d "$TMP/other/tree" ] && ok "refused path is left in place" || bad "refused path was moved"
-[ -z "$(ls "$TMP/other" | grep RETIRED)" ] && ok "no unrecorded .RETIRED left behind" \
+[ -z "$(ls -A "$TMP/other" | grep RETIRED)" ] && ok "no unrecorded .RETIRED left behind" \
                                             || bad "duplicate put left an unrecorded rename"
 
 # --- detection: write -------------------------------------------------------
 echo more >> "$R/one.txt"
 out=$("$RETIRE" review 2>&1 || true)
 check "write is flagged TOUCHED" "TOUCHED: contents modified" "$out"
-check "write names the modified file" "(one\.txt; baseline " "$out"
+check "write names the modified file" "(tree/one\.txt; baseline " "$out"
 check "write is flagged DRIFT"   "DRIFT: total bytes"         "$out"
 "$RETIRE" rebaseline tree >/dev/null
 
@@ -86,7 +88,7 @@ check "deleted file changes entry count" "DRIFT: entry count" "$("$RETIRE" revie
 if touch -a -d '+3 days' "$R/sub/two.txt" 2>/dev/null || touch -a -t "$(date -v+3d +%Y%m%d%H%M 2>/dev/null || echo 203001010000)" "$R/sub/two.txt" 2>/dev/null; then
   out=$("$RETIRE" review 2>&1 || true)
   check "future read is flagged" "TOUCHED: read" "$out"
-  check "read names the relative file path" "(sub/two\.txt; baseline " "$out"
+  check "read names the relative file path" "(tree/sub/two\.txt; baseline " "$out"
   "$RETIRE" rebaseline tree >/dev/null
 else
   printf '  skip touch -a unsupported here\n'
@@ -164,8 +166,8 @@ echo "alpha notes" > "$TMP/roots/proj/alpha/a/notes.txt"
 echo "beta notes" > "$TMP/roots/proj/beta/b/notes.txt"
 "$RETIRE" put "$TMP/roots/proj/alpha" --reason test >/dev/null
 "$RETIRE" put "$TMP/roots/proj/beta" --reason test >/dev/null
-A=$(ls -d "$TMP"/roots/proj/alpha.RETIRED.*)
-B=$(ls -d "$TMP"/roots/proj/beta.RETIRED.*)
+A="$TMP/roots/proj/.alpha.RETIRED.$today/alpha"
+B="$TMP/roots/proj/.beta.RETIRED.$today/beta"
 if find "$A" "$B" -exec touch -a -d '3 days ago' {} + 2>/dev/null &&
    before=$(stat -c %X "$A/a/notes.txt" "$B/b/notes.txt" 2>/dev/null); then
   printf '{"atime_slack_hours": 0}\n' > "$RETIRE_CONFIG"
@@ -184,7 +186,7 @@ fi
 # Everything else is still searched: next to and below the retired paths, and a live
 # directory that merely shares a retired path's name, which grep --exclude-dir (base
 # names only) would wrongly skip. Like grep -r, no symlink below a root is followed.
-O="$TMP/roots/other/$(basename "$A")"
+O="$TMP/roots/other/$(basename "$(dirname "$A")")"
 mkdir -p "$TMP/roots/proj/deep/x" "$TMP/roots/proj/node_modules" "$O" "$TMP/outside"
 for f in "$TMP/roots/proj/use.py" "$TMP/roots/proj/deep/x/use.py" "$O/use.py" "$A/a/mention.py" \
          "$TMP/roots/proj/node_modules/x.js" "$TMP/roots/proj/data.bin" "$TMP/outside/use.py"; do
@@ -196,7 +198,7 @@ out=$("$RETIRE" ack beta 2>&1)
 check  "reference check finds exactly the 3 live mentions"  "acknowledged 3 reference"  "$out"
 check  "  next to the retired paths"                        "roots/proj/use.py"         "$out"
 check  "  below a directory handed to grep whole"           "roots/proj/deep/x/use.py"  "$out"
-check  "  in a live directory sharing a retired path's name" "roots/other/alpha.RETIRED" "$out"
+check  "  in a live directory sharing a retired path's name" "roots/other/\.alpha\.RETIRED" "$out"
 absent "  but not inside another retired tree"              "mention.py"                "$out"
 absent "  nor in an excluded directory"                     "node_modules"              "$out"
 absent "  nor in a file type outside includes"              "data.bin"                  "$out"
@@ -217,6 +219,7 @@ out=$("$RETIRE" purge tree 2>&1) && bad "purge without --yes should exit non-zer
 # --- restore ----------------------------------------------------------------
 "$RETIRE" restore tree >/dev/null
 [ -d "$TMP/tree" ] && ok "restore put it back" || bad "restore failed"
+[ ! -e "$(dirname "$R")" ] && ok "restore removed the emptied folder" || bad "restore left the folder behind"
 absent "restored entry is hidden from default list" "restored" "$("$RETIRE" list 2>&1)"
 check "default list notes hidden historical entries" "historical; use --all" "$("$RETIRE" list 2>&1)"
 check "restored entry shows in list --all" "restored" "$("$RETIRE" list --all 2>&1)"
@@ -224,11 +227,11 @@ check "restored entry shows in list --all" "restored" "$("$RETIRE" list --all 2>
 # --- purge ------------------------------------------------------------------
 "$RETIRE" put "$TMP/tree" --reason test >/dev/null
 "$RETIRE" purge tree --yes >/dev/null && ok "purge --yes deletes a directory" || bad "purge failed on a directory"
-[ ! -e "$R" ] && ok "retired directory is gone" || bad "retired directory still exists"
+[ ! -e "$(dirname "$R")" ] && ok "retired folder is gone" || bad "retired folder still exists"
 echo ccc > "$TMP/one.pkl"
 "$RETIRE" put "$TMP/one.pkl" --reason test >/dev/null
 "$RETIRE" purge one.pkl --yes >/dev/null && ok "purge --yes deletes a single file" || bad "purge failed on a single file"
-[ -z "$(ls "$TMP" | grep '^one\.pkl')" ] && ok "retired file is gone" || bad "retired file still exists"
+[ -z "$(ls -A "$TMP" | grep 'one\.pkl')" ] && ok "retired file is gone" || bad "retired file still exists"
 absent "purged entries are hidden from default list" "purged" "$("$RETIRE" list 2>&1)"
 check "purged entries show in list --all" "purged" "$("$RETIRE" list --all 2>&1)"
 
@@ -282,7 +285,7 @@ assert [r["name"] for r in rows] == ["item_due", "item_big.bin", "a_very_long_di
 assert all(r["status"] == "retired" for r in rows)
 ' "$out_json" && ok "list --json outputs filtered sorted JSON array" || bad "list --json failed"
 
-D_PATH=$(ls -d "$TMP"/pipe/item_due.RETIRED.*)
+D_PATH="$TMP/pipe/.item_due.RETIRED.$today/item_due"
 echo extra >> "$D_PATH/s.txt"
 "$RETIRE" review item_due >/dev/null 2>&1 || true
 check  "list shows HITS column when hits exist"  "HITS"                "$("$RETIRE" list 2>&1)"
@@ -353,7 +356,7 @@ if [ "$(id -u)" -ne 0 ]; then
                                                         || check "unwritable ledger is reported" "could not record" "$out"
   chmod 755 "$RETIRE_STATE"
   [ -d "$TMP/rollme" ] && ok "rename was rolled back" || bad "path left renamed without a ledger entry"
-  [ -z "$(ls "$TMP" | grep '^rollme\.RETIRED')" ] && ok "no .RETIRED copy remains" || bad ".RETIRED copy remains"
+  [ -z "$(ls -A "$TMP" | grep 'rollme\.RETIRED')" ] && ok "no .RETIRED folder remains" || bad ".RETIRED folder remains"
 else
   printf '  skip  running as root: directory permissions are not enforced\n'
 fi
@@ -371,8 +374,8 @@ m0=$(mtime_ns "$TMP/keep/proj"); c0=$(ctime_ns "$TMP/keep/proj")
 "$RETIRE" put "$TMP/keep/proj/keepdir" --reason test >/dev/null
 [ "$(mtime_ns "$TMP/keep/proj")" = "$m0" ] && ok "put keeps the parent's mtime" \
                                            || bad "put changed the parent's mtime"
-[ -n "$(ls "$TMP/keep/proj" | grep '^keepdir\.RETIRED')" ] && ok "  and the rename still happened" \
-                                                             || bad "put did not rename"
+[ -d "$TMP/keep/proj/.keepdir.RETIRED.$today/keepdir" ] && ok "  and the move still happened" \
+                                                         || bad "put did not move the path"
 "$RETIRE" restore keepdir >/dev/null
 [ "$(mtime_ns "$TMP/keep/proj")" = "$m0" ] && ok "restore keeps the parent's mtime" \
                                            || bad "restore changed the parent's mtime"
@@ -380,7 +383,7 @@ m0=$(mtime_ns "$TMP/keep/proj"); c0=$(ctime_ns "$TMP/keep/proj")
 "$RETIRE" purge keepdir --yes >/dev/null
 [ "$(mtime_ns "$TMP/keep/proj")" = "$m0" ] && ok "purge keeps the parent's mtime" \
                                            || bad "purge changed the parent's mtime"
-[ -z "$(ls "$TMP/keep/proj")" ] && ok "  and the delete still happened" || bad "purge left the path"
+[ -z "$(ls -A "$TMP/keep/proj")" ] && ok "  and the delete still happened" || bad "purge left the path"
 [ "$(ctime_ns "$TMP/keep/proj")" != "$c0" ] && ok "parent ctime still records the change" \
                                             || bad "parent ctime did not move"
 if [ "$(id -u)" -ne 0 ]; then
@@ -394,13 +397,186 @@ if [ "$(id -u)" -ne 0 ]; then
 fi
 rm -rf "$TMP/keep"
 
+# --- several paths as one entry: one hidden folder in each directory ---------
+# Each path moves one level down, into .<name>.RETIRED.YYYYMMDD in its own directory:
+# nothing else in that directory moves, and paths from one directory share its folder.
+MP="$TMP/roots/mp"
+mkdir -p "$MP/proj/cache" "$MP/proj/old_dir" "$MP/proj/sub/cache"
+for f in a.parquet b.parquet keep.parquet; do echo "$f" > "$MP/proj/cache/$f"; done
+echo x > "$MP/proj/old_dir/x.txt"
+echo c > "$MP/proj/sub/cache/c.npz"
+echo "mentions b.parquet from inside a retired folder" > "$MP/proj/old_dir/inside.py"
+dirtimes(){ printf '%s,' "$(mtime_ns "$MP/proj")" "$(mtime_ns "$MP/proj/cache")" "$(mtime_ns "$MP/proj/sub/cache")"; }
+age_all(){ for d in "$MP/proj" "$MP/proj/cache" "$MP/proj/sub/cache"; do age_dir "$d"; done; }
+
+out=$("$RETIRE" put "$MP/proj/cache/a.parquet" "$MP/proj/cache/b.parquet" 2>&1) \
+  && bad "several paths without --name should fail" || check "several paths need --name" "with --name" "$out"
+out=$("$RETIRE" put --name mp "$MP/proj/cache" "$MP/proj/cache/a.parquet" 2>&1) \
+  && bad "a path inside another listed path should fail" \
+  || check "a path inside another listed path is refused" "which is also listed" "$out"
+out=$("$RETIRE" put --name mp "$MP/proj/cache/a.parquet" "$MP/proj/cache/a.parquet" 2>&1) \
+  && bad "a path listed twice should fail" || check "a path listed twice is refused" "listed twice" "$out"
+out=$("$RETIRE" put --name mp "$MP/proj/cache/a.parquet" "$MP/proj/cache/nope" 2>&1) \
+  && bad "a missing path among several should fail" \
+  || check "a missing path among several is refused" "no such path" "$out"
+[ -z "$(find "$MP" -name '*.RETIRED.*')" ] && [ -f "$MP/proj/cache/a.parquet" ] \
+  && ok "  and none of the refusals moved anything" || bad "a refused put moved something"
+
+age_all; t0=$(dirtimes)
+out=$("$RETIRE" put --name mp_caches "$MP/proj/cache/a.parquet" "$MP/proj/cache/b.parquet" \
+        "$MP/proj/old_dir" "$MP/proj/sub/cache/c.npz" --reason test --review-in 30d 2>&1)
+check "put of several paths reports them" "retired 4 paths as 'mp_caches'" "$out"
+F="$MP/proj/cache/.mp_caches.RETIRED.$today"
+G="$MP/proj/.mp_caches.RETIRED.$today"
+H="$MP/proj/sub/cache/.mp_caches.RETIRED.$today"
+[ -f "$F/a.parquet" ] && [ -f "$F/b.parquet" ] && ok "files from one directory share its folder" \
+                                               || bad "files are not in their directory's folder"
+[ -f "$G/old_dir/x.txt" ] && ok "a whole directory moves into its parent's folder" \
+                          || bad "directory is not in its parent's folder"
+[ -f "$H/c.npz" ] && ok "a file elsewhere goes into its own directory's folder" \
+                  || bad "file is not in its own directory's folder"
+[ -f "$MP/proj/cache/keep.parquet" ] && ok "  and what was not listed stays put" || bad "an unlisted file moved"
+[ ! -e "$MP/proj/cache/a.parquet" ] && [ ! -e "$MP/proj/old_dir" ] && [ ! -e "$MP/proj/sub/cache/c.npz" ] \
+  && ok "  and the original paths are gone" || bad "an original path is still there"
+[ "$(dirtimes)" = "$t0" ] && ok "put keeps the mtime of every directory it changes" \
+                          || bad "put changed a directory's mtime"
+check "list --full shows every folder" "sub/cache/\.mp_caches\.RETIRED\.$today  (1 path)" \
+  "$("$RETIRE" list --full 2>&1)"
+
+echo "reads b.parquet" > "$MP/proj/use.py"
+if find "$F" "$G" "$H" -exec touch -a -d '3 days ago' {} + 2>/dev/null &&
+   before=$(stat -c %X "$G/old_dir/inside.py" "$F/b.parquet" 2>/dev/null); then
+  "$RETIRE" rebaseline mp_caches >/dev/null
+  printf '{"atime_slack_hours": 0}\n' > "$RETIRE_CONFIG"
+  out=$("$RETIRE" review mp_caches 2>&1 || true)
+  rm -f "$RETIRE_CONFIG"
+  check  "references are looked for under every retired name" "REFERENCED in 1 new file.*proj/use\.py" "$out"
+  check  "  and the message says which name"                  "(mentions b\.parquet)"    "$out"
+  absent "  but not inside the retired folders"               "inside\.py"               "$out"
+  absent "review does not report its own reads of the folders" "TOUCHED"                "$out"
+  [ "$(stat -c %X "$G/old_dir/inside.py" "$F/b.parquet")" = "$before" ] \
+    && ok "review's grep reads nothing inside the folders" || bad "review's grep read inside a folder"
+else
+  printf '  skip  touch -a or stat -c unsupported here\n'
+fi
+check "ack covers every retired name" "acknowledged 1 reference" "$("$RETIRE" ack mp_caches 2>&1)"
+echo more >> "$F/a.parquet"
+out=$("$RETIRE" review mp_caches 2>&1 || true)
+check "a write names the file by where it was" "(cache/a\.parquet; baseline " "$out"
+check "  and changes the byte count"           "DRIFT: total bytes"           "$out"
+"$RETIRE" rebaseline mp_caches >/dev/null
+check "rebaseline covers every folder" "mp_caches \[holding\]" "$("$RETIRE" review mp_caches 2>&1 || true)"
+
+out=$("$RETIRE" put "$MP/proj/cache" 2>&1) \
+  && bad "retiring a directory that holds a retired folder should fail" \
+  || check "retiring a directory that holds a retired folder is refused" "retired by entry 'mp_caches'" "$out"
+out=$("$RETIRE" put --name again "$F/a.parquet" 2>&1) \
+  && bad "retiring a path inside a retired folder should fail" \
+  || check "retiring a path inside a retired folder is refused" "already retired" "$out"
+[ -d "$MP/proj/cache" ] && [ -f "$F/a.parquet" ] && ok "  and neither refusal moved anything" \
+                                                 || bad "a refused nested put moved something"
+
+mkdir "$MP/proj/old_dir"
+out=$("$RETIRE" restore mp_caches 2>&1) && bad "restore onto an occupied path should fail" \
+  || check "restore refuses an occupied original path" "original path is occupied: .*proj/old_dir" "$out"
+[ -f "$F/a.parquet" ] && [ -f "$H/c.npz" ] && ok "  and moves nothing back" || bad "a refused restore moved something"
+rmdir "$MP/proj/old_dir"
+echo stray > "$H/stray.txt"
+out=$("$RETIRE" restore mp_caches 2>&1) && bad "restore with a stray file in a folder should fail" \
+  || check "restore refuses a folder holding what it did not retire" "also holds stray\.txt" "$out"
+rm "$H/stray.txt"
+age_all; t0=$(dirtimes)
+check "restore moves every path back" "restored 4 paths of 'mp_caches'" "$("$RETIRE" restore mp_caches 2>&1)"
+[ -f "$MP/proj/cache/a.parquet" ] && [ -f "$MP/proj/old_dir/x.txt" ] && [ -f "$MP/proj/sub/cache/c.npz" ] \
+  && ok "  each to where it was" || bad "restore left a path in its folder"
+[ -z "$(find "$MP" -name '*.RETIRED.*')" ] && ok "  and removes the emptied folders" || bad "restore left a folder"
+[ "$(dirtimes)" = "$t0" ] && ok "restore keeps the mtime of every directory it changes" \
+                          || bad "restore changed a directory's mtime"
+
+"$RETIRE" put --name mp_caches "$MP/proj/cache/a.parquet" "$MP/proj/old_dir" "$MP/proj/sub/cache/c.npz" \
+  --reason test >/dev/null
+out=$("$RETIRE" purge mp_caches 2>&1) && bad "purge without --yes should exit non-zero" \
+  || check "purge without --yes lists every folder" "would delete 3 folders" "$out"
+age_all; t0=$(dirtimes)
+"$RETIRE" purge mp_caches --yes >/dev/null && ok "purge --yes deletes an entry with several folders" \
+                                           || bad "purge of several folders failed"
+[ -z "$(find "$MP" -name '*.RETIRED.*')" ] && [ ! -e "$MP/proj/old_dir" ] && [ -f "$MP/proj/cache/b.parquet" ] \
+  && ok "  every folder and nothing else" || bad "purge left a folder or deleted too much"
+[ "$(dirtimes)" = "$t0" ] && ok "purge keeps the mtime of every directory it changes" \
+                          || bad "purge changed a directory's mtime"
+
+mkdir -p "$MP/twins/a/cache" "$MP/twins/b/cache"
+"$RETIRE" put --name twins "$MP/twins/a/cache" "$MP/twins/b/cache" --reason test >/dev/null \
+  && [ -d "$MP/twins/a/.twins.RETIRED.$today/cache" ] && [ -d "$MP/twins/b/.twins.RETIRED.$today/cache" ] \
+  && ok "paths sharing a name in different directories fit one entry" || bad "same-named paths failed"
+"$RETIRE" purge twins --yes >/dev/null
+mkdir -p "$MP/named/thing"
+check "put --name names the entry for a single path" "\.renamed\.RETIRED\.$today/thing" \
+  "$("$RETIRE" put --name renamed "$MP/named/thing" --reason test 2>&1)"
+"$RETIRE" purge renamed --yes >/dev/null
+
+if [ "$(id -u)" -ne 0 ]; then
+  mkdir -p "$MP/w1" "$MP/w2"
+  echo 1 > "$MP/w1/one.txt"; echo 2 > "$MP/w2/two.txt"
+  chmod 555 "$MP/w2"
+  out=$("$RETIRE" put --name stuckput "$MP/w1/one.txt" "$MP/w2/two.txt" 2>&1) \
+    && bad "put into an unwritable directory should fail" \
+    || check "a put that cannot finish says what failed" "could not create .*w2/\.stuckput" "$out"
+  chmod 755 "$MP/w2"
+  [ -f "$MP/w1/one.txt" ] && [ -f "$MP/w2/two.txt" ] && [ -z "$(find "$MP/w1" "$MP/w2" -name '*.RETIRED.*')" ] \
+    && ok "  and moves back what it had already moved" || bad "a failed put left a path moved"
+  absent "  and records nothing" "stuckput" "$("$RETIRE" list 2>&1)"
+  chmod 555 "$RETIRE_STATE"
+  out=$("$RETIRE" put --name lockedout "$MP/w1/one.txt" "$MP/w2/two.txt" 2>&1) \
+    && bad "put of several paths with an unwritable ledger should fail" \
+    || check "an unwritable ledger is reported for several paths" "could not record" "$out"
+  chmod 755 "$RETIRE_STATE"
+  [ -f "$MP/w1/one.txt" ] && [ -f "$MP/w2/two.txt" ] && [ -z "$(find "$MP/w1" "$MP/w2" -name '*.RETIRED.*')" ] \
+    && ok "  and every path is moved back" || bad "an unrecorded put left a path moved"
+
+  mkdir -p "$MP/p1" "$MP/p2/locked"
+  echo 1 > "$MP/p1/one.txt"; echo 2 > "$MP/p2/locked/two.txt"
+  "$RETIRE" put --name halfway "$MP/p1/one.txt" "$MP/p2/locked" --reason test >/dev/null
+  chmod 555 "$MP/p2/.halfway.RETIRED.$today/locked"
+  out=$("$RETIRE" purge halfway --yes 2>&1) && bad "a purge that cannot delete everything should fail" \
+    || check "a failed purge says how far it got" "1 of 2 folders are deleted" "$out"
+  out=$("$RETIRE" review halfway 2>&1 || true)
+  check "review reports the unfinished purge" "INCOMPLETE PURGE" "$out"
+  out=$("$RETIRE" restore halfway 2>&1) && bad "restore of a half-purged entry should fail" \
+    || check "restore refuses a half-purged entry" "already deleted part of it" "$out"
+  chmod 755 "$MP/p2/.halfway.RETIRED.$today/locked"
+  "$RETIRE" purge halfway --yes >/dev/null && ok "a second purge finishes the job" || bad "the second purge failed"
+  [ -z "$(find "$MP/p1" "$MP/p2" -name '*.RETIRED.*')" ] && ok "  leaving no folder behind" \
+                                                          || bad "a folder survived the second purge"
+else
+  printf '  skip  running as root: directory permissions are not enforced\n'
+fi
+rm -rf "$MP"
+
+# --- entries in the layout used before 1.3.0 still work -----------------------
+# put used to rename a path in place, as path.RETIRED.YYYYMMDD; adopt still records that.
+mkdir -p "$TMP/legacy/legacy_entry.RETIRED.20261101"
+echo l > "$TMP/legacy/legacy_entry.RETIRED.20261101/l.txt"
+"$RETIRE" adopt "$TMP/legacy/legacy_entry.RETIRED.20261101" --reason test >/dev/null
+check "an old-layout entry reviews as before" "^legacy_entry \[holding\]" \
+  "$("$RETIRE" review legacy_entry 2>&1 || true)"
+out=$("$RETIRE" put "$TMP/legacy" 2>&1) && bad "retiring a directory holding an old-layout entry should fail" \
+  || check "retiring a directory holding an old-layout entry is refused" "retired by entry 'legacy_entry'" "$out"
+"$RETIRE" restore legacy_entry >/dev/null && [ -f "$TMP/legacy/legacy_entry/l.txt" ] \
+  && ok "an old-layout entry restores in place" || bad "old-layout restore failed"
+mv "$TMP/legacy/legacy_entry" "$TMP/legacy/legacy_entry.RETIRED.20261101"
+"$RETIRE" adopt "$TMP/legacy/legacy_entry.RETIRED.20261101" --reason test >/dev/null
+"$RETIRE" purge legacy_entry --yes >/dev/null && [ -z "$(ls -A "$TMP/legacy")" ] \
+  && ok "an old-layout entry purges" || bad "old-layout purge failed"
+rm -rf "$TMP/legacy"
+
 # --- real file read is caught immediately (no 36h blind spot) ----------------
 mkdir -p "$TMP/readtest"
 echo "important data" > "$TMP/readtest/data.txt"
 if touch -a -d '3 days ago' "$TMP/readtest/data.txt" "$TMP/readtest" 2>/dev/null &&
    before=$(stat -c %X "$TMP/readtest/data.txt" 2>/dev/null); then
   "$RETIRE" put "$TMP/readtest" --reason test --review-in 0d >/dev/null
-  RR=$(ls -d "$TMP"/readtest.RETIRED.*)
+  RR="$TMP/.readtest.RETIRED.$today/readtest"
   "$RETIRE" review >/dev/null 2>&1 || true            # advances dir scanned_at
   cat "$RR/data.txt" >/dev/null
   after=$(stat -c %X "$RR/data.txt" 2>/dev/null)
@@ -536,13 +712,13 @@ out=$("$RETIRE" restore symfile 2>&1) \
 rm "$TMP/symfile"
 "$RETIRE" restore symfile >/dev/null
 today=$(date +%Y%m%d)
-ln -s "$TMP/no_such_target" "$TMP/symfile.RETIRED.$today"
+ln -s "$TMP/no_such_target" "$TMP/.symfile.RETIRED.$today"
 out=$("$RETIRE" put "$TMP/symfile" --reason test 2>&1) \
   && bad "put over broken symlink dst should fail" \
   || check "put refuses existing broken symlink target" "target already exists" "$out"
-[ -L "$TMP/symfile.RETIRED.$today" ] && ok "broken symlink at dst was preserved" \
+[ -L "$TMP/.symfile.RETIRED.$today" ] && ok "broken symlink at dst was preserved" \
                                      || bad "broken symlink at dst was overwritten"
-rm "$TMP/symfile.RETIRED.$today" "$TMP/symfile"
+rm "$TMP/.symfile.RETIRED.$today" "$TMP/symfile"
 
 # --- bad config types are warned and ignored safely --------------------------
 printf '{"search_roots": "/nonexistent", "includes": "*.py", "atime_slack_hours": -5, "default_review_in": "bogus"}\n' > "$RETIRE_CONFIG"
@@ -574,7 +750,7 @@ RETIRE_SEARCH_ROOTS="$TMP/utf8root" "$RETIRE" ack utf8target >/dev/null \
 mkdir -p "$TMP/misstest"
 echo "payload" > "$TMP/misstest/f.txt"
 "$RETIRE" put "$TMP/misstest" --reason test >/dev/null
-RM=$(ls -d "$TMP"/misstest.RETIRED.*)
+RM="$TMP/.misstest.RETIRED.$today"
 rm -rf "$RM"
 out=$("$RETIRE" rebaseline misstest 2>&1) \
   && bad "rebaseline on missing path should exit non-zero" \
@@ -623,7 +799,7 @@ fi
 mkdir -p "$TMP/dirnoise"
 echo "payload" > "$TMP/dirnoise/data.txt"
 "$RETIRE" put "$TMP/dirnoise" --reason test >/dev/null
-DN=$(ls -d "$TMP"/dirnoise.RETIRED.*)
+DN="$TMP/.dirnoise.RETIRED.$today/dirnoise"
 if touch -a -d '+3 days' "$DN" 2>/dev/null || touch -a -t "$(date -v+3d +%Y%m%d%H%M 2>/dev/null || echo 203001010000)" "$DN" 2>/dev/null; then
   # Strip file_atime/dir_atime to simulate a pre-1.2.1 legacy ledger baseline, and sync
   # ctime so only the future dir atime differs from baseline.
@@ -693,8 +869,8 @@ echo a > "$TMP/rb1/a.txt"
 echo b > "$TMP/rb2/b.txt"
 "$RETIRE" put "$TMP/rb1" --reason test >/dev/null
 "$RETIRE" put "$TMP/rb2" --reason test >/dev/null
-RB1=$(ls -d "$TMP"/rb1.RETIRED.*)
-RB2=$(ls -d "$TMP"/rb2.RETIRED.*)
+RB1="$TMP/.rb1.RETIRED.$today/rb1"
+RB2="$TMP/.rb2.RETIRED.$today/rb2"
 echo more >> "$RB1/a.txt"
 echo more >> "$RB2/b.txt"
 "$RETIRE" review rb1 rb2 >/dev/null 2>&1 || true
@@ -724,7 +900,7 @@ if [ "$(id -u)" -ne 0 ]; then
   echo "secret" > "$TMP/unreadable_tree/priv/data.txt"
   chmod 000 "$TMP/unreadable_tree/priv"
   "$RETIRE" put "$TMP/unreadable_tree" --reason test --review-in 0d >/dev/null
-  UT=$(ls -d "$TMP"/unreadable_tree.RETIRED.*)
+  UT="$TMP/.unreadable_tree.RETIRED.$today/unreadable_tree"
   out=$("$RETIRE" review unreadable_tree 2>&1 || true)
   chmod 755 "$UT/priv"
   check  "unreadable subdir inside retired tree flags UNVERIFIED" "UNVERIFIED"    "$out"

@@ -9,7 +9,7 @@ later before anything is actually removed.
 
 ```console
 $ retire put /srv/old_cache --reason "superseded by parquet" --review-in 6m
-retired /srv/old_cache -> /srv/old_cache.RETIRED.20260901 (2.5 GB, review after 2027-03-01)
+retired /srv/old_cache -> /srv/.old_cache.RETIRED.20260901/old_cache (2.5 GB, review after 2027-03-01)
 
 $ retire review
 old_cache [holding] 2.5 GB
@@ -35,14 +35,44 @@ silently reading stale data. Timestamp checks tell you something *touched* the t
 the move tells you something *broke without it*, which is the question you actually
 care about.
 
+## Where retired paths go
+
+`put` moves each path one level down, into a hidden folder in its own directory, as
+shown above. Several paths can be retired as one entry. Paths from the same directory
+share that directory's folder, and a path in another directory gets a folder there:
+
+```console
+$ retire put --name proj_caches /work/proj/cache/a.parquet /work/proj/cache/b.parquet /work/proj/old_runs
+retired 3 paths as 'proj_caches' (1.2 GB, review after 2027-02-28):
+    /work/proj/.proj_caches.RETIRED.20261130  (1 path)
+    /work/proj/cache/.proj_caches.RETIRED.20261130  (2 paths)
+```
+
+Nothing else in a directory moves, and each path keeps its name. `restore` moves every
+path back to where it was and removes the emptied folders; `purge` deletes the folders.
+`--name` is required for several paths; a single path's entry is named after its
+basename unless `--name` is given.
+
+The leading dot keeps the folders out of `ls`, file managers, and the readers that skip
+hidden directories: `glob.glob('**/*.parquet', recursive=True)`, bash `**`, ripgrep,
+and pandas or pyarrow reading a whole directory. Walkers that do not skip them
+(`os.walk`, `pathlib.Path.rglob`, `find`) still find the files under their old names.
+`ls -a` or `retire list --full` shows the folders.
+
+`put` refuses to retire a directory that holds another active entry's retired path, or
+a path already inside one; moving either would break the other entry.
+
+Entries made before 1.3.0 were renamed in place, as `path.RETIRED.YYYYMMDD`. They keep
+that layout, and `review`, `restore` and `purge` handle both.
+
 ## Directory times
 
-Renaming or deleting a name updates the modification time of the directory that holds
-it, so retiring `proj/cache` would make `proj` sort as recently worked on in `ls -t` and
-file managers. `put`, `restore` and `purge` set that directory's mtime back to what it
-was. Its ctime, which cannot be set, still records the change (`ls -lc`). Setting an
-explicit time requires owning the directory; where that fails, the new mtime stays and
-`retire` prints a warning.
+Creating, renaming or deleting a name updates the modification time of the directory
+that holds it, so retiring `proj/cache` would make `proj` sort as recently worked on in
+`ls -t` and file managers. `put`, `restore` and `purge` set the mtime of every directory
+they change back to what it was. Their ctime, which cannot be set, still records the
+change (`ls -lc`). Setting an explicit time requires owning the directory; where that
+fails, the new mtime stays and `retire` prints a warning.
 
 ## Install
 
@@ -80,7 +110,7 @@ export MANPATH="$HOME/.local/share/man:$MANPATH"
 
 | Command | Does |
 |---|---|
-| `retire put <path>` | Rename aside as `<path>.RETIRED.YYYYMMDD` and record it |
+| `retire put <path>... [--name N]` | Move each path into `.<name>.RETIRED.YYYYMMDD` in its own directory and record them as one entry |
 | `retire adopt <path>` | Record something you already moved by hand |
 | `retire list [--all\|--due] [--sort K] [--full]` | Show the active pipeline (sorted by review date; `--all` for full history, `--json` for scripts) |
 | `retire review [name ...] [--due] [--notify]` | Read-only safety check (all active, `--due` only, or specific names) |
@@ -100,7 +130,7 @@ Full reference: `man retire`.
 | `TOUCHED` | Newer file `atime` (reads), or any `mtime` (writes) or `ctime` (rename, chmod, chown), with the relative path |
 | `EARLIER` | A hit from a previous review, remembered until you `rebaseline` |
 | `DRIFT` | Entry count or byte count changed — files added or deleted inside |
-| `REFERENCED` | The name still appears in your configured source roots, outside retired paths |
+| `REFERENCED` | The name of a retired path still appears in your configured source roots, outside retired paths |
 | `UNVERIFIED` | The reference check could not run — reported, never passed off as clean |
 
 An entry is `INVESTIGATE` if any of those fire, `SAFE TO PURGE` once the review date
@@ -144,7 +174,7 @@ Two more of review's own reads were reported as external ones until 1.2.0:
 need that, put an audit watch on the path instead:
 
 ```sh
-sudo auditctl -w /srv/old_cache.RETIRED.20260901 -p rwa -k retire
+sudo auditctl -w /srv/.old_cache.RETIRED.20260901 -p rwa -k retire
 sudo ausearch -k retire
 ```
 
@@ -199,18 +229,23 @@ signal is less predictable. `mtime`, `ctime` and the count checks are unaffected
 
 ## Caveats
 
-- **Short names are noisy.** `REFERENCED` matches the name as a whole word, literally.
-  A two-character name will match unrelated prose. Read the list once, then `ack` it.
+- **Short names are noisy.** `REFERENCED` matches each retired path's name as a whole
+  word, literally: a directory called `cache` matches every mention of the word. Read
+  the list once, then `ack` it. Entries made before 1.3.0 are searched for by their
+  entry name.
 - **Scanners that read file contents can still cause false positives.** Bare directory
   listings (`find`, `du`, `ls`) are ignored, but tools that open files (backups, antivirus,
   or search tools sniffing header bytes) still bump file `atime`. Each `TOUCHED` line
   includes the relative path to help tell real reads from scanner noise.
 - **`noatime` mounts record no reads at all**, leaving `mtime`, `ctime` and the counts.
-- **Cross-filesystem moves are not atomic.** `put` uses `os.rename`, which fails across
-  filesystems rather than silently copying 2 GB.
-- **Names are basenames.** An entry is named after the last component of its path, and
-  two active entries cannot share a name: `put` refuses a second `cache` before moving
-  anything. Move such directories into one uniquely named directory and retire that.
+- **Moves never copy.** Each path moves into a folder in its own directory with
+  `os.rename`, so it stays on its filesystem. A path that is itself a mount point fails
+  to move rather than being copied, and `put` moves back whatever it had already moved.
+- **Entry names are unique.** Two active entries cannot share a name: `put` refuses a
+  second `cache` before moving anything. Give it another with `--name`, or retire both
+  in one entry.
+- **Recursive walkers still see retired files.** See
+  [Where retired paths go](#where-retired-paths-go).
 
 ## Tests
 

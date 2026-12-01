@@ -5,7 +5,7 @@ Nothing here deletes anything except `purge`, which requires an explicit --yes a
 prints what it is about to remove. `review` is read-only by design: it reports a
 verdict and never acts on it.
 
-  retire put <path> [--reason R] [--review-in 90d]   rename aside + record
+  retire put <path>... [--name N] [--reason R] ...   move aside + record
   retire adopt <retired_path> [--name N] ...         record an already-moved path
   retire list [--all|--due] [--sort K] [--full]      show active pipeline (or full ledger)
   retire review [name ...] [--due] [--notify]        read-only safety check
@@ -17,7 +17,7 @@ verdict and never acts on it.
 
 `retire ?`, `retire help [command]` and `man retire` all show documentation.
 """
-import argparse, contextlib, fcntl, json, math, os, platform, re, shutil, signal, stat, subprocess, sys, tempfile, time
+import argparse, contextlib, errno, fcntl, json, math, os, platform, re, shutil, signal, stat, subprocess, sys, tempfile, time
 from datetime import date, datetime, timedelta
 from fnmatch import fnmatchcase
 
@@ -28,7 +28,7 @@ for _stream in (sys.stdout, sys.stderr):
         except Exception:
             pass
 
-__version__ = "1.2.1"
+__version__ = "1.3.0"
 
 
 def _fspath(p):
@@ -198,7 +198,7 @@ def _fmt_size(n):
 
 # ------------------------------------------------------------------- tripwire
 
-def _tree_scan(path, with_paths=False):
+def _tree_scan(path, with_paths=False, label=None):
     """Tripwire snapshot: newest atime/mtime/ctime, entry count, total bytes.
 
     file_atime catches non-directory reads, mtime catches writes, ctime catches
@@ -207,6 +207,9 @@ def _tree_scan(path, with_paths=False):
     byte total. Bare directory atimes are recorded for diagnostics/compatibility
     but do not trigger TOUCHED, since scandir and common tools (find, du, rg,
     indexers) bump directory atimes without reading any files.
+
+    With `with_paths`, also says which entry holds each newest time: `label(p)` if
+    given, else the path relative to `path` when `path` is a directory.
     """
     snap = {"bytes": 0, "entries": 0, "atime": 0.0, "file_atime": 0.0, "dir_atime": 0.0,
             "mtime": 0.0, "ctime": 0.0, "scanned_at": 0.0, "unreadable": 0}
@@ -214,9 +217,12 @@ def _tree_scan(path, with_paths=False):
     is_root_dir = [False]
 
     def rel_label(p):
-        if not is_root_dir[0]:
+        if label is not None:
+            rel = label(p)
+        elif not is_root_dir[0]:
             return ""
-        rel = "." if p == path else os.path.relpath(p, path)
+        else:
+            rel = "." if p == path else os.path.relpath(p, path)
         return rel.encode("utf-8", "replace").decode("utf-8")
 
     def absorb(p, is_top=False):
@@ -291,13 +297,94 @@ def _baseline_of(e):
     return {}
 
 
+# ---------------------------------------------------------------- entry layout
+#
+# put (since 1.3.0) moves each path one level down, into a folder in its own directory:
+# D/x becomes D/.<name>.RETIRED.YYYYMMDD/x. Paths retired together from one directory
+# share its folder, and the entry records {"path": folder, "members": [x, ...]} for each
+# folder under "folders". Entries made by older versions, and adopted ones, record the
+# renamed path itself as "retired_path", next to "original_path".
+
+def _roots(e):
+    """The retired paths of entry `e`: what review scans and purge deletes."""
+    if "folders" in e:
+        return [f["path"] for f in e["folders"]]
+    return [e["retired_path"]]
+
+
+def _moves(f):
+    """[(retired path, original path), ...] for the members of folder record `f`."""
+    d = os.path.dirname(f["path"])
+    return [(os.path.join(f["path"], m), os.path.join(d, m)) for m in f["members"]]
+
+
+def _key(e):
+    """Identifies an entry across a reload of the ledger."""
+    return (e["name"], _roots(e)[0])
+
+
+def _ref_names(e):
+    """What the reference check looks for: the names code would use to reach the paths."""
+    if "folders" in e:
+        return list(dict.fromkeys(m for f in e["folders"] for m in f["members"]))
+    return [e["name"]]
+
+
+def _missing_roots(e):
+    # lexists, because exists() would resolve a retired symlink and update its atime.
+    return [r for r in _roots(e) if not os.path.lexists(_fspath(r))]
+
+
+def _missing_flag(e, missing):
+    roots = _roots(e)
+    if len(roots) == 1:
+        return "MISSING (moved or deleted outside this tool)"
+    return ("MISSING (%d of %d folders moved or deleted outside this tool: %s%s)"
+            % (len(missing), len(roots), missing[0], " ..." if len(missing) > 1 else ""))
+
+
+def _scan_entry(e, with_paths=False):
+    """_tree_scan() over every retired path of `e`, merged into one snapshot.
+
+    Entries are labelled by where they were before they moved, relative to the
+    directory holding the folder, or to the common directory of several folders:
+    cache/x.parquet rather than cache/.<name>.RETIRED.YYYYMMDD/x.parquet. A folder
+    itself is labelled by its own path.
+    """
+    if "folders" not in e:
+        return _tree_scan(_fspath(e["retired_path"]), with_paths)
+    folders = [_fspath(f["path"]) for f in e["folders"]]
+    dirs = [os.path.dirname(folder) for folder in folders]
+    base = dirs[0] if len(dirs) == 1 else os.path.commonpath(dirs)
+    merged, paths = None, None
+    for folder, d in zip(folders, dirs):
+        lead = os.path.relpath(d, base)
+
+        def label(p, folder=folder, lead=lead):
+            if p == folder:
+                return os.path.relpath(folder, base)
+            return os.path.normpath(os.path.join(lead, os.path.relpath(p, folder)))
+
+        snap, where = _tree_scan(folder, True, label=label)
+        if merged is None:
+            merged, paths = snap, where
+            continue
+        for k in ("bytes", "entries", "unreadable"):
+            merged[k] += snap[k]
+        merged["scanned_at"] = max(merged["scanned_at"], snap["scanned_at"])
+        for k in ("atime", "file_atime", "dir_atime", "mtime", "ctime"):
+            if snap[k] > merged[k]:
+                merged[k], paths[k] = snap[k], where[k]
+    return (merged, paths) if with_paths else merged
+
+
 def _fmt_touch(label, ts, rel, ref_label, ref_ts):
     ctx = ("%s; %s %s" % (rel, ref_label, _fmt(ref_ts))) if rel else ("%s %s" % (ref_label, _fmt(ref_ts)))
     return "TOUCHED: %s at %s (%s)" % (label, _fmt(ts), ctx)
 
 
-def _drift(e, path):
-    """(flags, snapshot) describing how the tree changed since its baseline.
+def _drift(e):
+    """(flags, snapshot) describing how the entry's trees changed since its baseline.
 
     Only non-directory atimes (files and symlinks) trigger TOUCHED: read, because
     lstat() never bumps them while directory listings (readdir) are constantly
@@ -306,7 +393,7 @@ def _drift(e, path):
     and entry/byte counts.
     """
     base = _baseline_of(e)
-    now, paths = _tree_scan(path, with_paths=True)
+    now, paths = _scan_entry(e, with_paths=True)
     out = []
     slack_s = float(CFG["atime_slack_hours"]) * 3600
 
@@ -441,154 +528,111 @@ def _add_issue(issues, msg):
         issues.append(msg)
 
 
-def _grep_refs(name, operands_result):
-    """(hits, issues) for files still mentioning `name`.
+@contextlib.contextmanager
+def _pattern_file(names):
+    """Path of a temporary file holding `names`, one per line, for grep -f.
 
-    `operands_result` comes from _grep_operands(). Advisory only -- prose mentions
-    count too. `issues` is non-empty whenever the check could not complete cleanly.
+    Patterns go in a file rather than on the command line, so an entry that retired
+    thousands of paths still takes a single pass over the search roots.
     """
-    operands, op_issues = operands_result
-    issues = list(op_issues)
-    if operands is None:
-        return [], issues    # no search root: grep with no path operands reads stdin
-    cmd = ["grep", "-rlFw", "--binary-files=without-match"]
-    for inc in CFG["includes"]:
-        cmd.append("--include=" + inc)
-    for ex in CFG["exclude_dirs"]:
-        cmd.append("--exclude-dir=" + ex)
-    cmd += ["-e", _fspath(name), "--"]
-    hits, seen, deadline = [], set(), time.time() + 180
+    fd, path = tempfile.mkstemp(prefix="retire-names.", suffix=".txt")
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            for n in names:
+                fh.write(os.fsencode(_fspath(n)) + b"\n")
+        yield path
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
+def _grep_paths(cmd, operands, issues, deadline):
+    """(paths as raw bytes, aborted) from running `cmd` over `operands` in batches."""
+    out, seen = [], set()
     for batch in _batches(operands):
         rem = deadline - time.time()
         if rem <= 0:
             _add_issue(issues, "grep timed out")
-            break
+            return out, True
         try:
             proc = subprocess.run(cmd + batch, capture_output=True,
                                   stdin=subprocess.DEVNULL, timeout=rem)
         except subprocess.TimeoutExpired:
             _add_issue(issues, "grep timed out")
-            break
+            return out, True
         except OSError as exc:
             _add_issue(issues, "grep unavailable: %s" % (exc.strerror or exc))
-            break
+            return out, True
         for raw_ln in proc.stdout.splitlines():
-            s = raw_ln.rstrip(b"\r\n").decode("utf-8", "replace")
-            if s and s not in seen:
-                seen.add(s)
-                hits.append(s)
+            raw = raw_ln.rstrip(b"\r\n")
+            if raw and raw not in seen:
+                seen.add(raw)
+                out.append(raw)
         if proc.returncode not in (0, 1):
-            err_text = (proc.stderr or b"").decode("utf-8", "replace").strip()
-            err_lines = err_text.splitlines()
+            err_lines = (proc.stderr or b"").decode("utf-8", "replace").strip().splitlines()
             detail = err_lines[0] if err_lines else ("exit status %d" % proc.returncode)
             _add_issue(issues, "grep failed (%s)" % detail)
-    return hits, issues
+    return out, False
 
 
-def _grep_refs_many(names, operands_result):
-    """(refs_by_name, issues) for files still mentioning each name in `names`.
+def _grep_refs(groups, operands_result):
+    """({key: files mentioning any of its names}, issues) for `groups` = {key: [name, ...]}.
 
-    Runs one recursive grep across all names to find candidate files, then attributes
-    only those candidate files back to individual names. Avoids walking search_roots
-    once per active entry when several entries are retired.
+    One recursive grep over the search roots finds every file that mentions any of the
+    names. With more than one group, a second grep over just those files sorts them
+    out per group, so the roots are walked once however many entries are checked.
+    `operands_result` comes from _grep_operands(). Advisory only -- prose mentions count
+    too. `issues` is non-empty whenever the check could not complete cleanly.
     """
     operands, op_issues = operands_result
     issues = list(op_issues)
-    unique = list(dict.fromkeys(names))
-    if not unique:
-        return {}, issues
-    if operands is None:
-        return {n: [] for n in unique}, issues
-    if len(unique) == 1:
-        hits, single_issues = _grep_refs(unique[0], operands_result)
-        return {unique[0]: hits}, single_issues
-
-    # Stage 1: one recursive pass per pattern batch to find files mentioning ANY name.
-    # Capture stdout as raw bytes and round-trip paths via os.fsdecode so non-UTF-8
-    # filenames still open cleanly in Stage 2 before decoding display strings with replace.
-    base_cmd = ["grep", "-rlFw", "--binary-files=without-match"]
-    for inc in CFG["includes"]:
-        base_cmd.append("--include=" + inc)
-    for ex in CFG["exclude_dirs"]:
-        base_cmd.append("--exclude-dir=" + ex)
-
-    candidates, seen = [], set()
+    result = {k: [] for k in groups}
+    names = list(dict.fromkeys(n for ns in groups.values() for n in ns))
+    if operands is None or not names:
+        return result, issues    # no search root: grep with no path operands reads stdin
     deadline = time.time() + 180
-    aborted = False
-    for name_batch in _batches(unique, limit=16 * 1024):
-        pat_args = []
-        for n in name_batch:
-            pat_args += ["-e", _fspath(n)]
-        cmd = base_cmd + pat_args + ["--"]
-        for batch in _batches(operands):
-            rem = deadline - time.time()
-            if rem <= 0:
-                _add_issue(issues, "grep timed out")
-                aborted = True
-                break
-            try:
-                proc = subprocess.run(cmd + batch, capture_output=True,
-                                      stdin=subprocess.DEVNULL, timeout=rem)
-            except subprocess.TimeoutExpired:
-                _add_issue(issues, "grep timed out")
-                aborted = True
-                break
-            except OSError as exc:
-                _add_issue(issues, "grep unavailable: %s" % (exc.strerror or exc))
-                aborted = True
-                break
-            for raw_ln in proc.stdout.splitlines():
-                raw_path = raw_ln.rstrip(b"\r\n")
-                if raw_path and raw_path not in seen:
-                    seen.add(raw_path)
-                    candidates.append(os.fsdecode(raw_path))
-            if proc.returncode not in (0, 1):
-                err_text = (proc.stderr or b"").decode("utf-8", "replace").strip()
-                err_lines = err_text.splitlines()
-                detail = err_lines[0] if err_lines else ("exit status %d" % proc.returncode)
-                _add_issue(issues, "grep failed (%s)" % detail)
-        if aborted:
-            break
-
-    result = {n: [] for n in unique}
-    if not candidates or aborted:
+    cmd = ["grep", "-rlFw", "--binary-files=without-match"]
+    for inc in CFG["includes"]:
+        cmd.append("--include=" + inc)
+    for ex in CFG["exclude_dirs"]:
+        cmd.append("--exclude-dir=" + ex)
+    with _pattern_file(names) as pf:
+        found, aborted = _grep_paths(cmd + ["-f", pf, "--"], operands, issues, deadline)
+    if aborted:
         return result, issues
 
-    # Stage 2: attribute only the matching candidate files to each name (no -r walk).
-    for n in unique:
-        cmd = ["grep", "-lFw", "--binary-files=without-match", "-e", _fspath(n), "--"]
-        hits, hit_seen = [], set()
-        for batch in _batches(candidates):
-            rem = deadline - time.time()
-            if rem <= 0:
-                _add_issue(issues, "grep timed out")
-                aborted = True
-                break
-            try:
-                proc = subprocess.run(cmd + batch, capture_output=True,
-                                      stdin=subprocess.DEVNULL, timeout=rem)
-            except subprocess.TimeoutExpired:
-                _add_issue(issues, "grep timed out")
-                aborted = True
-                break
-            except OSError as exc:
-                _add_issue(issues, "grep unavailable: %s" % (exc.strerror or exc))
-                aborted = True
-                break
-            for raw_ln in proc.stdout.splitlines():
-                s = raw_ln.rstrip(b"\r\n").decode("utf-8", "replace")
-                if s and s not in hit_seen:
-                    hit_seen.add(s)
-                    hits.append(s)
-            if proc.returncode not in (0, 1):
-                err_text = (proc.stderr or b"").decode("utf-8", "replace").strip()
-                err_lines = err_text.splitlines()
-                detail = err_lines[0] if err_lines else ("exit status %d" % proc.returncode)
-                _add_issue(issues, "grep failed (%s)" % detail)
-        result[n] = hits
+    # Paths go back to grep as os.fsdecode() strings, so non-UTF-8 names still open;
+    # what is shown and stored (acked_refs) is decoded with replacement.
+    every = set(names)
+    candidates = [os.fsdecode(raw) for raw in found]
+    for k, ns in groups.items():
+        if set(ns) == every:
+            result[k] = [raw.decode("utf-8", "replace") for raw in found]
+            continue
+        if not candidates:
+            continue
+        with _pattern_file(ns) as pf:
+            hits, aborted = _grep_paths(["grep", "-lFw", "--binary-files=without-match",
+                                         "-f", pf, "--"], candidates, issues, deadline)
+        result[k] = [raw.decode("utf-8", "replace") for raw in hits]
         if aborted:
             break
     return result, issues
+
+
+def _mentioned(names, files):
+    """Which of `names` occur as words in `files`, for the REFERENCED message only."""
+    with _pattern_file(names) as pf:
+        try:
+            proc = subprocess.run(["grep", "-ohFw", "--binary-files=without-match", "-m", "20",
+                                   "-f", pf, "--"] + [_fspath(f) for f in files],
+                                  capture_output=True, stdin=subprocess.DEVNULL, timeout=20)
+        except (OSError, subprocess.TimeoutExpired):
+            return []
+    return list(dict.fromkeys(m.decode("utf-8", "replace")
+                              for m in proc.stdout.splitlines() if m))
 
 
 # -------------------------------------------------------------- notification
@@ -719,13 +763,20 @@ def _name_taken(entries, name):
     return any(x["name"] == name and x["status"] == "retired" for x in entries)
 
 
-def _record(original_path, retired_path, reason, review_in, name=None):
-    name = _validate_name(name if name is not None else os.path.basename(original_path))
-    snap = _tree_scan(retired_path)
-    entry = {
+def _append(entry):
+    """Add `entry` to the ledger, refusing a name that an active entry already has."""
+    with _ledger_lock():
+        entries = _load()
+        if _name_taken(entries, entry["name"]):
+            sys.exit("already an active ledger entry named %r" % entry["name"])
+        entries.append(entry)
+        _save(entries)
+    return entry
+
+
+def _new_entry(name, reason, review_in, snap):
+    return {
         "name": name,
-        "original_path": original_path,
-        "retired_path": retired_path,
         "retired_on": date.today().isoformat(),
         "review_after": (date.today() + review_in).isoformat(),
         "bytes": snap["bytes"],
@@ -734,54 +785,145 @@ def _record(original_path, retired_path, reason, review_in, name=None):
         "acked_refs": [],
         "status": "retired",
     }
-    with _ledger_lock():
-        entries = _load()
-        if _name_taken(entries, name):
-            sys.exit("already an active ledger entry named %r" % name)
-        entries.append(entry)
-        _save(entries)
-    return entry
+
+
+def _record(original_path, retired_path, reason, review_in, name=None):
+    """Record a path renamed aside in place (adopt; put did this before 1.3.0)."""
+    name = _validate_name(name if name is not None else os.path.basename(original_path))
+    entry = {"name": name, "original_path": original_path, "retired_path": retired_path}
+    entry.update(_new_entry(name, reason, review_in, _tree_scan(retired_path)))
+    return _append(entry)
+
+
+def _unmove(moved):
+    """Rename each (old, new) pair in `moved` back from new to old, last first.
+
+    Never overwrites: if something now occupies old, that path stays at new. Returns
+    what could not be moved back, or "" when everything was.
+    """
+    stuck = []
+    for old, new in reversed(moved):
+        if os.path.lexists(old):
+            stuck.append("%s is occupied, so it stays at %s" % (old, new))
+            continue
+        try:
+            os.rename(new, old)
+        except OSError as exc:
+            stuck.append("could not move %s back to %s (%s)" % (new, old, exc.strerror or exc))
+    return "; ".join(stuck)
+
+
+def _undo_put(moved, made):
+    """Move back what put moved and remove the folders it made; "" if fully undone."""
+    problems = [_unmove(moved)]
+    for folder in reversed(made):
+        try:
+            os.rmdir(folder)
+        except OSError as exc:
+            # A folder still holding a path that could not move back is already reported.
+            if not problems[0] or exc.errno not in (errno.ENOTEMPTY, errno.EEXIST):
+                problems.append("could not remove %s (%s)" % (folder, exc.strerror or exc))
+    return "; ".join(p for p in problems if p)
 
 
 def cmd_put(a):
-    src = _resolve_target(a.path, "retire")
-    if not os.path.lexists(src):
-        sys.exit("no such path: %s" % src)
-    if _contains_state(src):
-        sys.exit("refusing to retire path containing retire state directory (%s): %s"
-                 % (STATE, src))
-    name = _validate_name(os.path.basename(src))
-    # Entries are named after the basename. Refuse a taken name before anything moves:
-    # checking only inside _record, after the rename, left the path renamed but unrecorded.
-    if _name_taken(_load(), name):
+    srcs = [_resolve_target(p, "retire") for p in a.paths]
+    for src in srcs:
+        if not os.path.lexists(src):
+            sys.exit("no such path: %s" % src)
+        if _contains_state(src):
+            sys.exit("refusing to retire path containing retire state directory (%s): %s"
+                     % (STATE, src))
+        if any(c in os.path.basename(src) for c in "\n\r"):
+            sys.exit("cannot retire %r: the reference check cannot search for a name with "
+                     "a line break in it" % src)
+    if a.name is None and len(srcs) > 1:
+        sys.exit("name the entry with --name when retiring several paths; nothing was moved")
+    name = _validate_name(a.name if a.name is not None else os.path.basename(srcs[0]))
+
+    reals = [_real(s) for s in srcs]
+    listed = {}
+    for src, real in zip(srcs, reals):
+        if real in listed:
+            sys.exit("%s is listed twice; nothing was moved" % src)
+        listed[real] = src
+    for src, real in zip(srcs, reals):
+        d = os.path.dirname(real)
+        while d not in listed and os.path.dirname(d) != d:
+            d = os.path.dirname(d)
+        if d in listed:
+            sys.exit("%s is inside %s, which is also listed; nothing was moved" % (src, listed[d]))
+
+    entries = _load()
+    # Refuse a taken name before anything moves: checking only once the paths had moved
+    # left them moved but unrecorded.
+    if _name_taken(entries, name):
         sys.exit("already an active ledger entry named %r; nothing was moved" % name)
-    dst = "%s.RETIRED.%s" % (src, date.today().strftime("%Y%m%d"))
-    if os.path.lexists(dst):
-        sys.exit("target already exists: %s" % dst)
-    with _keep_dir_times(os.path.dirname(src)):
+    # A retired path inside a path being retired would move along with it, and the entry
+    # that retired it would lose track of it.
+    held = [(_real(r), x["name"]) for x in entries if x["status"] == "retired"
+            for r in _roots(x)]
+    for src, real in zip(srcs, reals):
+        for r, owner in held:
+            if r == real or real.startswith(r + os.sep):
+                sys.exit("%s is already retired, by entry %r; nothing was moved" % (src, owner))
+            if r.startswith(real + os.sep):
+                sys.exit("%s holds %s, retired by entry %r; restore or purge that entry first; "
+                         "nothing was moved" % (src, r, owner))
+
+    # Each path moves one level down, into a folder in its own directory; paths from one
+    # directory share its folder.
+    folder_name = ".%s.RETIRED.%s" % (name, date.today().strftime("%Y%m%d"))
+    groups = {}                         # real directory -> (directory as given, its paths)
+    for src, real in zip(srcs, reals):
+        groups.setdefault(os.path.dirname(real), (os.path.dirname(src), []))[1].append(src)
+    plan = []
+    for d in sorted(groups):
+        shown, members = groups[d]
+        folder = os.path.join(shown, folder_name)
+        if os.path.lexists(folder):
+            sys.exit("target already exists: %s; nothing was moved" % folder)
+        plan.append((folder, members))
+
+    moved, made = [], []
+    with _keep_dir_times(*[os.path.dirname(f) for f, _ in plan]):
+        step = "start"
         try:
-            os.rename(src, dst)                  # same fs -> atomic, no copy
-        except OSError as exc:
-            sys.exit("could not rename %s: %s" % (src, exc))
-        try:
-            e = _record(src, dst, a.reason, a.review_in)
+            for folder, members in plan:
+                step = "create %s" % folder
+                os.mkdir(folder)
+                made.append(folder)
+                for src in members:
+                    step = "move %s into %s" % (src, folder)
+                    dst = os.path.join(folder, os.path.basename(src))
+                    os.rename(src, dst)          # same filesystem -> atomic, no copy
+                    moved.append((src, dst))
+            folders = [{"path": f, "members": [os.path.basename(s) for s in m]}
+                       for f, m in plan]
+            step = "record %r" % name
+            entry = _new_entry(name, a.reason, a.review_in, _scan_entry({"folders": folders}))
+            entry["folders"] = folders
+            e = _append(entry)
         except BaseException as exc:
-            # Any failure to record (ledger unwritable, a racing put, Ctrl-C during the
-            # scan) must not leave a rename the ledger does not know about: move it back
-            # first, without clobbering anything recreated at src in the meantime.
-            if os.path.lexists(src):
-                sys.exit("could not record %s (%s) and %s is now occupied; retired copy is at %s"
-                         % (src, exc, src, dst))
-            try:
-                os.rename(dst, src)
-            except OSError as back:
-                sys.exit("could not record %s (%s) and could not move it back (%s); it is at %s"
-                         % (src, exc, back, dst))
+            # Any failure (a path that cannot move, an unwritable ledger, a racing put,
+            # Ctrl-C during the scan) must not leave paths moved that the ledger does not
+            # know about: move them back, without clobbering anything recreated meanwhile.
+            stuck = _undo_put(moved, made)
+            if stuck:
+                sys.exit("could not %s (%s), and could not undo everything: %s"
+                         % (step, exc, stuck))
             if isinstance(exc, OSError):
-                sys.exit("could not record %s: %s; moved it back, nothing changed" % (src, exc))
+                sys.exit("could not %s: %s; moved everything back, nothing changed" % (step, exc))
             raise
-    print("retired %s -> %s (%.1f GB, review after %s)"
-          % (src, dst, e["bytes"] / 1e9, e["review_after"]))
+    if len(srcs) == 1:
+        print("retired %s -> %s (%.1f GB, review after %s)"
+              % (srcs[0], os.path.join(plan[0][0], os.path.basename(srcs[0])),
+                 e["bytes"] / 1e9, e["review_after"]))
+    else:
+        print("retired %d paths as %r (%.1f GB, review after %s):"
+              % (len(srcs), name, e["bytes"] / 1e9, e["review_after"]))
+        for folder, members in plan:
+            print("    %s  (%d path%s)" % (folder, len(members), "" if len(members) == 1 else "s"))
 
 
 def cmd_adopt(a):
@@ -893,10 +1035,17 @@ def cmd_list(a):
             line = fmt % (name, st, ret, rev, sz, reason)
         print(line.rstrip())
         if a.full:
-            if e["status"] == "retired":
+            done = e.get("purged_on") or e.get("restored_on") or "?"
+            if "folders" in e:
+                for f in e["folders"]:
+                    n = len(f["members"])
+                    tail = "%d path%s" % (n, "" if n == 1 else "s")
+                    if e["status"] != "retired":
+                        tail += "; %s on %s" % (e["status"], done)
+                    print("    path: %s  (%s)" % (f["path"], tail))
+            elif e["status"] == "retired":
                 print("    path: %s" % e["retired_path"])
             else:
-                done = e.get("purged_on") or e.get("restored_on") or "?"
                 print("    path: %s (%s on %s)" % (e["original_path"], e["status"], done))
             for x in e.get("events") or []:
                 print("    hit (%s): %s" % (x.get("seen", "?"), x.get("flag", "")))
@@ -922,7 +1071,7 @@ def _commit_review_updates(updates):
         for fe in fresh:
             if fe["status"] != "retired":
                 continue
-            key = (fe["name"], fe["retired_path"])
+            key = _key(fe)
             if key not in updates:
                 continue
             orig_base, new_scanned_at, new_events = updates[key]
@@ -981,33 +1130,43 @@ def cmd_review(a):
     # Scan every targeted tree before running any reference check. grep reads directories
     # and files under the search roots, so a tree scanned after a grep could see that grep
     # as a read; _grep_operands() also keeps grep out of every active retired path (even
-    # untargeted ones). lexists, because exists() would resolve a retired symlink and
-    # update its atime. Persist scanned_at even if interrupted mid-run so an aborted scan
+    # untargeted ones). Persist scanned_at even if interrupted mid-run so an aborted scan
     # never poisons the next review.
     scans, updates, committed = [], {}, False
     try:
         for e in targets:
-            rpath = _fspath(e["retired_path"])
-            if os.path.lexists(rpath):
-                tripped, snap = _drift(e, rpath)
+            missing = _missing_roots(e)
+            if e.get("purged_folders"):
+                tripped, snap = ["INCOMPLETE PURGE (%d of %d folders deleted before purge "
+                                 "failed; run: retire purge %s --yes)"
+                                 % (len(e["purged_folders"]), len(_roots(e)), e["name"])], None
+            elif missing:
+                tripped, snap = [_missing_flag(e, missing)], None
             else:
-                tripped, snap = ["MISSING (moved or deleted outside this tool)"], None
+                tripped, snap = _drift(e)
             scans.append((tripped, snap))
-            updates[(e["name"], e["retired_path"])] = (
+            updates[_key(e)] = (
                 dict(_baseline_of(e)),
                 snap["scanned_at"] if snap is not None else None,
                 [],
             )
-        operands = _grep_operands([e["retired_path"] for e in active])
-        refs_by_name, ref_issues = _grep_refs_many([e["name"] for e in targets], operands)
+        operands = _grep_operands([r for x in active for r in _roots(x)])
+        refs_by_key, ref_issues = _grep_refs({_key(e): _ref_names(e) for e in targets}, operands)
 
         for e, (tripped, snap) in zip(targets, scans):
             flags = list(tripped)
-            found = refs_by_name.get(e["name"], [])
+            found = refs_by_key.get(_key(e), [])
             refs = [r for r in found if r not in set(e.get("acked_refs", []))]
             if refs:
-                flags.append("REFERENCED in %d new file(s): %s"
-                             % (len(refs), ", ".join(refs[:3]) + (" ..." if len(refs) > 3 else "")))
+                msg = ("REFERENCED in %d new file(s): %s"
+                       % (len(refs), ", ".join(refs[:3]) + (" ..." if len(refs) > 3 else "")))
+                names = _ref_names(e)
+                if len(names) > 1:          # say which of the retired names they mention
+                    said = _mentioned(names, refs[:3])
+                    if said:
+                        msg += " (mentions %s%s)" % (", ".join(said[:3]),
+                                                     " ..." if len(said) > 3 else "")
+                flags.append(msg)
             if ref_issues:
                 flags.append("UNVERIFIED: reference check could not complete (%s)"
                              % "; ".join(ref_issues))
@@ -1026,13 +1185,14 @@ def cmd_review(a):
                     known.add(f)
             earlier = [x for x in remembered if x["flag"] not in flags]
 
-            updates[(e["name"], e["retired_path"])] = (
+            updates[_key(e)] = (
                 dict(_baseline_of(e)),
                 snap["scanned_at"] if snap is not None else None,
                 new_events,
             )
 
-            serious = ("TOUCHED", "DRIFT", "REFERENCED", "MISSING", "NO BASELINE", "UNVERIFIED")
+            serious = ("TOUCHED", "DRIFT", "REFERENCED", "MISSING", "INCOMPLETE PURGE",
+                       "NO BASELINE", "UNVERIFIED")
             if any(f.startswith(serious) for f in flags) or earlier:
                 verdict = "INVESTIGATE"
             elif due:
@@ -1071,8 +1231,9 @@ def cmd_review(a):
 def cmd_ack(a):
     entries = _load()
     e = _find(entries, a.name)
-    refs, issues = _grep_refs(e["name"], _grep_operands(
-        [x["retired_path"] for x in entries if x["status"] == "retired"]))
+    found, issues = _grep_refs({_key(e): _ref_names(e)}, _grep_operands(
+        [r for x in entries if x["status"] == "retired" for r in _roots(x)]))
+    refs = found[_key(e)]
     if issues:
         sys.exit("reference check could not complete (%s); nothing acked" % "; ".join(issues))
     with _ledger_lock():
@@ -1108,14 +1269,15 @@ def cmd_rebaseline(a):
 
     snaps, skipped = {}, 0
     for e in targets:
-        if not os.path.lexists(e["retired_path"]):
+        missing = _missing_roots(e)
+        if missing:
             if a.all:
                 sys.stderr.write("retire: skipping missing path for %r: %s\n"
-                                 % (e["name"], e["retired_path"]))
+                                 % (e["name"], missing[0]))
                 skipped += 1
                 continue
-            sys.exit("retired path is missing: %s" % e["retired_path"])
-        snaps[(e["name"], e["retired_path"])] = _tree_scan(e["retired_path"])
+            sys.exit("retired path is missing: %s" % missing[0])
+        snaps[_key(e)] = _scan_entry(e)
 
     if not snaps:
         return 1 if skipped else 0
@@ -1124,20 +1286,20 @@ def cmd_rebaseline(a):
     with _ledger_lock():
         fresh = _load()
         for e in targets:
-            key = (e["name"], e["retired_path"])
+            key = _key(e)
             if key not in snaps:
                 continue
-            fe = next((x for x in fresh
-                       if x["name"] == e["name"] and x["status"] == "retired"), None)
+            fe = next((x for x in fresh if x["status"] == "retired" and _key(x) == key), None)
             if fe is None:
                 continue
-            if not os.path.lexists(fe["retired_path"]):
+            missing = _missing_roots(fe)
+            if missing:
                 if a.all:
                     sys.stderr.write("retire: skipping missing path for %r: %s\n"
-                                     % (fe["name"], fe["retired_path"]))
+                                     % (fe["name"], missing[0]))
                     skipped += 1
                     continue
-                sys.exit("retired path is missing: %s" % fe["retired_path"])
+                sys.exit("retired path is missing: %s" % missing[0])
             snap = snaps[key]
             old = _baseline_of(fe)
             cleared = len(fe.get("events", []))
@@ -1160,75 +1322,181 @@ def cmd_rebaseline(a):
     return 1 if skipped else 0
 
 
+def _restore_in_place(entries, e):
+    """Rename a path that was renamed aside in place back; returns what to print."""
+    retired_path, original_path = e["retired_path"], e["original_path"]
+    if not os.path.lexists(retired_path):
+        sys.exit("retired path is missing: %s" % retired_path)
+    if retired_path == original_path:
+        sys.exit("cannot restore %r: adopted in place (original path equals retired path: %s)"
+                 % (e["name"], retired_path))
+    if os.path.lexists(original_path):
+        sys.exit("original path is occupied: %s" % original_path)
+    with _keep_dir_times(os.path.dirname(retired_path), os.path.dirname(original_path)):
+        try:
+            os.rename(retired_path, original_path)
+        except OSError as exc:
+            sys.exit("could not restore %s: %s" % (retired_path, exc))
+        try:
+            e["status"] = "restored"
+            e["restored_on"] = date.today().isoformat()
+            _save(entries)
+        except BaseException as exc:
+            if os.path.lexists(retired_path):
+                sys.exit("could not update ledger (%s) and %s is now occupied; restored copy is at %s"
+                         % (exc, retired_path, original_path))
+            try:
+                os.rename(original_path, retired_path)
+            except OSError as back:
+                sys.exit("could not update ledger (%s) and could not move %s back (%s); it is at %s"
+                         % (exc, original_path, back, original_path))
+            if isinstance(exc, OSError):
+                sys.exit("could not update ledger: %s; moved it back, nothing changed" % exc)
+            raise
+    return "restored %s -> %s" % (retired_path, original_path)
+
+
+def _restore_folders(entries, e):
+    """Move every path of a folder entry back to where it was; returns what to print.
+
+    Checks everything before it moves anything: each folder must hold exactly the paths
+    it was given, and none of their original places may be occupied.
+    """
+    if e.get("purged_folders"):
+        sys.exit("cannot restore %r: an earlier purge already deleted part of it; finish "
+                 "that with: retire purge %s --yes" % (e["name"], e["name"]))
+    plan = []
+    for f in e["folders"]:
+        folder = f["path"]
+        if not os.path.lexists(folder):
+            sys.exit("retired path is missing: %s" % folder)
+        try:
+            present = set(os.listdir(folder))
+        except OSError as exc:
+            sys.exit("could not list %s: %s; nothing changed" % (folder, exc.strerror or exc))
+        gone = [m for m in f["members"] if m not in present]
+        if gone:
+            sys.exit("retired path is missing: %s" % os.path.join(folder, gone[0]))
+        extra = sorted(present - set(f["members"]))
+        if extra:
+            sys.exit("%s also holds %s, which %s not retired with it; move %s out first; "
+                     "nothing changed"
+                     % (folder, ", ".join(extra[:3]) + (" ..." if len(extra) > 3 else ""),
+                        "was" if len(extra) == 1 else "were", "it" if len(extra) == 1 else "them"))
+        for _, original in _moves(f):
+            if os.path.lexists(original):
+                sys.exit("original path is occupied: %s" % original)
+        plan.append((folder, _moves(f)))
+
+    moved, left = [], []
+    with _keep_dir_times(*[os.path.dirname(folder) for folder, _ in plan]):
+        step = "start"
+        try:
+            for folder, moves in plan:
+                for retired, original in moves:
+                    step = "move %s back to %s" % (retired, original)
+                    os.rename(retired, original)
+                    moved.append((retired, original))
+            step = "update ledger"
+            e["status"] = "restored"
+            e["restored_on"] = date.today().isoformat()
+            _save(entries)
+        except BaseException as exc:
+            stuck = _unmove(moved)
+            if stuck:
+                sys.exit("could not %s (%s), and could not undo everything: %s"
+                         % (step, exc, stuck))
+            if isinstance(exc, OSError):
+                sys.exit("could not %s: %s; moved everything back, nothing changed" % (step, exc))
+            raise
+        for folder, _ in plan:
+            try:
+                os.rmdir(folder)
+            except OSError as exc:
+                left.append("%s (%s)" % (folder, exc.strerror or exc))
+    if left:
+        sys.stderr.write("retire: restored, but could not remove the emptied folder %s\n"
+                         % "; ".join(left))
+    if len(moved) == 1:
+        return "restored %s -> %s" % moved[0]
+    return "restored %d paths of %r to where they were" % (len(moved), e["name"])
+
+
 def cmd_restore(a):
     try:
         with _ledger_lock():
             entries = _load()
             e = _find(entries, a.name)
-            retired_path, original_path = e["retired_path"], e["original_path"]
-            if not os.path.lexists(retired_path):
-                sys.exit("retired path is missing: %s" % retired_path)
-            if retired_path == original_path:
-                sys.exit("cannot restore %r: adopted in place (original path equals retired path: %s)"
-                         % (a.name, retired_path))
-            if os.path.lexists(original_path):
-                sys.exit("original path is occupied: %s" % original_path)
-            with _keep_dir_times(os.path.dirname(retired_path), os.path.dirname(original_path)):
-                try:
-                    os.rename(retired_path, original_path)
-                except OSError as exc:
-                    sys.exit("could not restore %s: %s" % (retired_path, exc))
-                try:
-                    e["status"] = "restored"
-                    e["restored_on"] = date.today().isoformat()
-                    _save(entries)
-                except BaseException as exc:
-                    if os.path.lexists(retired_path):
-                        sys.exit("could not update ledger (%s) and %s is now occupied; restored copy is at %s"
-                                 % (exc, retired_path, original_path))
-                    try:
-                        os.rename(original_path, retired_path)
-                    except OSError as back:
-                        sys.exit("could not update ledger (%s) and could not move %s back (%s); it is at %s"
-                                 % (exc, original_path, back, original_path))
-                    if isinstance(exc, OSError):
-                        sys.exit("could not update ledger: %s; moved it back, nothing changed" % exc)
-                    raise
+            msg = (_restore_folders if "folders" in e else _restore_in_place)(entries, e)
     except OSError as exc:
         sys.exit("could not lock ledger: %s; nothing changed" % exc)
-    print("restored %s -> %s" % (retired_path, original_path))
+    print(msg)
+
+
+def _delete(path):
+    if os.path.isdir(path) and not os.path.islink(path):
+        shutil.rmtree(path)
+    else:
+        os.remove(path)                 # a path renamed aside in place can be a single file
 
 
 def cmd_purge(a):
     if not a.yes:
         e = _find(_load(), a.name)
-        sys.exit("would delete %s (%.1f GB). Re-run with --yes to confirm."
-                 % (e["retired_path"], e["bytes"] / 1e9))
+        todo = [r for r in _roots(e) if r not in set(e.get("purged_folders") or [])]
+        if len(todo) == 1:
+            sys.exit("would delete %s (%.1f GB). Re-run with --yes to confirm."
+                     % (todo[0], e["bytes"] / 1e9))
+        print("would delete %d folders (%.1f GB):" % (len(todo), e["bytes"] / 1e9))
+        for r in todo:
+            print("    %s" % r)
+        sys.exit("Re-run with --yes to confirm.")
+    deleted = []
     try:
         with _ledger_lock():
             entries = _load()
             e = _find(entries, a.name)
-            retired_path = e["retired_path"]
-            if not os.path.lexists(retired_path):
-                sys.exit("retired path is missing: %s" % retired_path)
-            print("deleting %s (%.1f GB) ..." % (retired_path, e["bytes"] / 1e9))
-            with _keep_dir_times(os.path.dirname(retired_path)):
-                try:
-                    if os.path.isdir(retired_path) and not os.path.islink(retired_path):
-                        shutil.rmtree(retired_path)
-                    else:
-                        os.remove(retired_path)  # put also accepts single files
-                except OSError as exc:
-                    sys.exit("could not delete %s: %s" % (retired_path, exc))
+            roots = _roots(e)
+            done = set(e.get("purged_folders") or [])
+            todo = [r for r in roots if r not in done]
+            for r in todo:
+                if not os.path.lexists(r):
+                    sys.exit("retired path is missing: %s" % r)
+            what = todo[0] if len(todo) == 1 else "%d folders" % len(todo)
+            print("deleting %s (%.1f GB) ..." % (what, e["bytes"] / 1e9))
+            with _keep_dir_times(*[os.path.dirname(r) for r in todo]):
+                for r in todo:
+                    try:
+                        _delete(r)
+                    except OSError as exc:
+                        if not done and not deleted:
+                            sys.exit("could not delete %s: %s" % (r, exc))
+                        # Part of the entry is gone: record which part, so that review
+                        # reports it and a second purge can finish the job.
+                        e["purged_folders"] = [x for x in roots if x in done or x in deleted]
+                        try:
+                            _save(entries)
+                        except OSError:
+                            pass
+                        sys.exit("could not delete %s: %s; %d of %d folders are deleted. Fix "
+                                 "the cause and run purge again."
+                                 % (r, exc, len(e["purged_folders"]), len(roots)))
+                    deleted.append(r)
+            e.pop("purged_folders", None)
             e["status"] = "purged"
             e["purged_on"] = date.today().isoformat()
             try:
                 _save(entries)
             except OSError as exc:
-                sys.exit("deleted %s, but could not update ledger: %s" % (retired_path, exc))
+                sys.exit("deleted %s, but could not update ledger: %s" % (what, exc))
     except OSError as exc:
         sys.exit("could not lock ledger: %s; nothing deleted" % exc)
-    _log("PURGED %s" % retired_path)
+    finally:
+        for r in deleted:
+            try:
+                _log("PURGED %s" % r)
+            except OSError:
+                pass
     print("done")
 
 
@@ -1286,8 +1554,11 @@ def build_parser():
     P = {}
     span = _default_review_span()
 
-    p = sub.add_parser("put", help="rename a path aside and record it")
-    p.add_argument("path")
+    p = sub.add_parser("put", help="move paths aside and record them as one entry")
+    p.add_argument("paths", nargs="+", metavar="path")
+    p.add_argument("--name", default=None,
+                   help="entry name (default: the basename of a single path; "
+                        "required for several)")
     p.add_argument("--reason", default="")
     p.add_argument("--review-in", type=_parse_span, default=span)
     p.set_defaults(func=cmd_put); P["put"] = p
